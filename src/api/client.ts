@@ -3,7 +3,31 @@ const base =
 
 let cachedDevToken: string | null = null;
 
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+}
+
+function canUseLocalDevelopmentAuth(): boolean {
+  if (!import.meta.env.DEV || typeof window === "undefined") return false;
+  try {
+    return isLoopbackHost(window.location.hostname) && isLoopbackHost(new URL(base).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export async function getDevToken(): Promise<string> {
+  if (typeof window !== "undefined" && window.sessionStorage?.vdaToken) {
+    return window.sessionStorage.vdaToken;
+  }
+  if (import.meta.env.VITE_DEV_AUTH_TOKEN) {
+    return import.meta.env.VITE_DEV_AUTH_TOKEN;
+  }
+  // Never request a privileged development credential from a network-accessible UI/API.
+  if (!canUseLocalDevelopmentAuth()) {
+    return "";
+  }
   if (cachedDevToken) {
     return cachedDevToken;
   }
@@ -19,18 +43,7 @@ export async function getDevToken(): Promise<string> {
   } catch (err) {
     // Ignore fetch failure
   }
-  return (import.meta as any).env?.VITE_DEV_AUTH_TOKEN || "dev-token";
-}
-
-export function generateUUID(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
+  return "";
 }
 
 export class ApiError extends Error {
@@ -57,7 +70,7 @@ export async function api<T>(
   if (authToken) {
     headers.set("Authorization", `Bearer ${authToken}`);
   }
-  headers.set("X-Correlation-Id", generateUUID());
+  headers.set("X-Correlation-Id", crypto.randomUUID());
   if (!(init.body instanceof FormData) && init.body)
     headers.set("Content-Type", "application/json");
   const r = await fetch(base + path, { ...init, headers });

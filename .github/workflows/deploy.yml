@@ -1,0 +1,140 @@
+name: VDA Admin UI CI/CD
+
+# Builds and deploys only the admin portal container (vda_ui_dev) on the shared EC2 server, the same way the backend
+# repository deploys vda_backend_dev. The backend, databases and other applications' containers are never touched:
+# no `down`, no prune. The previous image is kept as vda-ui:rollback and restored automatically if the new one fails.
+#
+# Setup (once, in this repository's Settings):
+#   Secrets   EC2_HOST, EC2_USERNAME, EC2_SSH_KEY, EC2_SSH_PASSPHRASE, EC2_HOST_FINGERPRINT (same values as the backend)
+#   Variables VDA_UI_DIR   folder of the vda-ui clone on the server (for example ~/vda/ui)
+# Optional on the server, never in git: <VDA_UI_DIR>/.build.env with VITE_API_BASE_URL / VITE_DEV_AUTH_TOKEN build values.
+
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push waits for the running one.
+concurrency:
+  group: vda-ui-dev-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Type-check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Type-check and build
+        run: npm run build
+
+  deploy:
+    name: Deploy to EC2
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check settings
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          VDA_UI_DIR: ${{ vars.VDA_UI_DIR }}
+        run: |
+          errors=0
+          [ -n "$EC2_HOST" ] || { echo "::error::Secret EC2_HOST is not set."; errors=1; }
+          [ -n "$EC2_SSH_KEY" ] || { echo "::error::Secret EC2_SSH_KEY is not set."; errors=1; }
+          [ -n "$VDA_UI_DIR" ] || { echo "::error::Repository variable VDA_UI_DIR (folder of the vda-ui clone on the server) is not set."; errors=1; }
+          exit "$errors"
+
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        env:
+          TRIGGER_SHA: ${{ github.sha }}
+          VDA_UI_DIR: ${{ vars.VDA_UI_DIR }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          passphrase: ${{ secrets.EC2_SSH_PASSPHRASE }}
+          fingerprint: ${{ secrets.EC2_HOST_FINGERPRINT }}
+          timeout: 30s
+          command_timeout: 25m
+          envs: TRIGGER_SHA,VDA_UI_DIR
+          script: |
+            set -eu
+            export GIT_TERMINAL_PROMPT=0
+            NAME=vda_ui_dev
+            eval cd "$VDA_UI_DIR"
+
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "Deployment stopped: the server's working copy has local changes. Nothing was changed."
+              git status --short
+              exit 1
+            fi
+
+            # Same branch handling as the backend: check out dev and fast-forward to the triggering commit.
+            if ! git config --get-all remote.origin.fetch | grep -qE '^\+?refs/heads/(\*|dev):refs/remotes/origin/(\*|dev)$'; then
+              git config --add remote.origin.fetch '+refs/heads/dev:refs/remotes/origin/dev'
+            fi
+            git fetch origin dev
+            if git show-ref --verify --quiet refs/heads/dev; then git checkout dev; else git checkout -b dev --track origin/dev; fi
+            git pull --ff-only origin dev
+            if ! git merge-base --is-ancestor "$TRIGGER_SHA" HEAD; then
+              echo "Deployment stopped: dev on the server does not contain $TRIGGER_SHA."
+              exit 1
+            fi
+
+            # Optional build values kept only on the server (never in git).
+            if [ -f .build.env ]; then set -a; . ./.build.env; set +a; fi
+
+            echo "Building vda-ui at $(git rev-parse --short HEAD)"
+            docker build \
+              --build-arg VITE_API_BASE_URL="${VITE_API_BASE_URL:-https://vda-api.mdtlabs.org/api/v1}" \
+              --build-arg VITE_DEV_AUTH_TOKEN="${VITE_DEV_AUTH_TOKEN:-}" \
+              -t vda-ui:candidate .
+
+            # Reuse the running container's ports, network and restart policy, so the site stays where it is.
+            if ! docker container inspect "$NAME" >/dev/null 2>&1; then
+              echo "Deployment stopped: container $NAME not found; start it once by hand so its ports and network are known."
+              exit 1
+            fi
+            PORTS=$(docker inspect -f '{{range $p, $c := .HostConfig.PortBindings}}{{range $c}}-p {{if .HostIp}}{{.HostIp}}:{{end}}{{.HostPort}}:{{$p}} {{end}}{{end}}' "$NAME")
+            NET=$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$NAME")
+            RESTART=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$NAME")
+            HOSTPORT=$(docker inspect -f '{{range $p, $c := .HostConfig.PortBindings}}{{range $c}}{{.HostPort}} {{end}}{{end}}' "$NAME" | awk '{print $1}')
+            FLAGS="$PORTS --network $NET --restart ${RESTART:-unless-stopped}"
+            echo "Container settings: $FLAGS"
+
+            docker tag "$(docker inspect -f '{{.Image}}' "$NAME")" vda-ui:rollback
+            docker tag vda-ui:candidate vda-ui:latest
+            docker rm -f "$NAME"
+            # shellcheck disable=SC2086
+            docker run -d --name "$NAME" $FLAGS vda-ui:latest
+
+            ok=0
+            for i in $(seq 1 15); do
+              if curl -fsS "http://127.0.0.1:${HOSTPORT}/healthz" >/dev/null && curl -fsS "http://127.0.0.1:${HOSTPORT}/" >/dev/null; then ok=1; break; fi
+              sleep 2
+            done
+            if [ "$ok" != 1 ]; then
+              echo "New image failed the health check; restoring vda-ui:rollback."
+              docker rm -f "$NAME"
+              # shellcheck disable=SC2086
+              docker run -d --name "$NAME" $FLAGS vda-ui:rollback
+              exit 1
+            fi
+            docker ps --filter "name=^/${NAME}$"
+            echo "Deployed vda-ui $(git rev-parse --short HEAD)"
